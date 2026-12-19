@@ -1,7 +1,21 @@
 // ============================================================
 // 花我最多錢 - Virtual Closet PWA
 // ============================================================
-import JSZip from 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm';
+// JSZip is only needed for backup export/import, so it is loaded on demand.
+// A static import here would leave the whole app blank whenever the CDN is
+// unreachable, because a failed static import stops this module from running.
+const JSZIP_URL = 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/+esm';
+let _jszip = null;
+async function loadJSZip() {
+  if (!_jszip) {
+    try {
+      _jszip = (await import(JSZIP_URL)).default;
+    } catch {
+      throw new Error('無法載入壓縮元件，請確認網路連線後再試一次');
+    }
+  }
+  return _jszip;
+}
 
 // ===== Constants =====
 const SEASONS = ['春&秋', '夏', '冬'];
@@ -30,8 +44,12 @@ const DAY = 86400000;
 const DB_NAME = 'virtual-closet';
 const DB_VERSION = 1;
 
+// One shared connection instead of opening a new one for every read/write.
+let _dbPromise = null;
+
 function openDB() {
-  return new Promise((resolve, reject) => {
+  if (_dbPromise) return _dbPromise;
+  _dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = (e) => {
       const db = e.target.result;
@@ -46,47 +64,43 @@ function openDB() {
         db.createObjectStore('images'); // key = imageID, value = Blob
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      // Let another tab (or a test) upgrade/delete the DB, then reopen lazily.
+      db.onversionchange = () => { db.close(); _dbPromise = null; };
+      db.onclose = () => { _dbPromise = null; };
+      resolve(db);
+    };
+    req.onerror = () => { _dbPromise = null; reject(req.error); };
   });
+  return _dbPromise;
 }
 
-async function dbPut(store, value, key) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(store, 'readwrite');
-    const req = key !== undefined ? tx.objectStore(store).put(value, key) : tx.objectStore(store).put(value);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
+// Run one request against a store. iOS Safari can drop the IndexedDB
+// connection while the app is in the background, which makes the cached
+// connection throw InvalidStateError — reopen once and retry.
+async function dbRequest(store, mode, makeRequest) {
+  for (let attempt = 0; ; attempt++) {
+    const db = await openDB();
+    try {
+      return await new Promise((resolve, reject) => {
+        const req = makeRequest(db.transaction(store, mode).objectStore(store));
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    } catch (err) {
+      if (attempt === 0 && err?.name === 'InvalidStateError') { _dbPromise = null; continue; }
+      throw err;
+    }
+  }
 }
 
-async function dbGet(store, key) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(store, 'readonly').objectStore(store).get(key);
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
-
-async function dbDelete(store, key) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(store, 'readwrite').objectStore(store).delete(key);
-    req.onsuccess = () => resolve();
-    req.onerror = () => reject(req.error);
-  });
-}
-
-async function dbAll(store) {
-  const db = await openDB();
-  return new Promise((resolve, reject) => {
-    const req = db.transaction(store, 'readonly').objectStore(store).getAll();
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
-  });
-}
+const dbPut = (store, value, key) =>
+  dbRequest(store, 'readwrite', s => (key !== undefined ? s.put(value, key) : s.put(value)));
+const dbGet = (store, key) => dbRequest(store, 'readonly', s => s.get(key));
+const dbDelete = (store, key) => dbRequest(store, 'readwrite', s => s.delete(key)).then(() => undefined);
+const dbAll = (store) => dbRequest(store, 'readonly', s => s.getAll());
+const dbAllKeys = (store) => dbRequest(store, 'readonly', s => s.getAllKeys());
 
 // ===== State =====
 const state = {
@@ -227,6 +241,9 @@ async function loadImagesNow(selector) {
 async function init() {
   state.categories = await dbAll('categories');
   state.items = await dbAll('items');
+  // Snapshot image keys at boot, before the user can add any new photo,
+  // so the orphan sweep below can never touch a blob created this session.
+  const bootImageKeys = await dbAllKeys('images').catch(() => []);
 
   if (state.categories.length === 0) {
     for (let i = 0; i < DEFAULT_CATEGORIES.length; i++) {
@@ -242,8 +259,41 @@ async function init() {
   // Restore add-item form if page was reloaded during bg removal
   restoreDraft();
 
-  history.replaceState({ view: state.currentView }, '', '#' + state.currentView);
+  // The closet is always the root history entry (depth 0). If a draft was
+  // restored, put the form on top of it so "back" lands in the closet.
+  history.replaceState(histState('closet', 0), '', '#closet');
+  if (state.currentView !== 'closet') {
+    navDepth = 1;
+    history.pushState(histState(state.currentView, 1), '', '#' + state.currentView);
+  }
   renderApp();
+
+  requestPersistentStorage();
+  sweepOrphanImages(bootImageKeys);
+}
+
+// Ask the browser not to evict our data under storage pressure.
+// All data lives only on this device, so this matters more than usual.
+function requestPersistentStorage() {
+  try {
+    navigator.storage?.persisted?.().then(already => {
+      if (!already) return navigator.storage.persist();
+    }).catch(() => {});
+  } catch {}
+}
+
+// Delete photos no item refers to: left behind when a photo was taken and
+// the form discarded, or when a photo was replaced. Only keys that existed
+// at boot are considered, and the restored draft's photo is kept.
+async function sweepOrphanImages(bootKeys) {
+  if (!bootKeys.length || state.items.length === 0) return;
+  const keep = new Set(state.items.map(i => normalizeId(i.imageID)));
+  if (state.editingItem?.imageID) keep.add(normalizeId(state.editingItem.imageID));
+  const orphans = bootKeys.filter(k => !keep.has(normalizeId(k)));
+  for (const k of orphans) {
+    try { await dbDelete('images', k); } catch {}
+  }
+  if (orphans.length) console.info(`[cleanup] removed ${orphans.length} unused photo(s)`);
 }
 
 // ===== Filtering / Sorting / Stats =====
@@ -306,8 +356,11 @@ function computeStats() {
   const items = state.items;
   const count = items.length;
   const total = items.reduce((s, i) => s + (i.price || 0), 0);
-  const avg = count ? total / count : 0;
-  const most = items.filter(i => (i.price || 0) > 0).slice().sort((a, b) => b.price - a.price)[0] || null;
+  // Average over items that have a price; unpriced (0) items would drag it down
+  const priced = items.filter(i => (i.price || 0) > 0);
+  const avg = priced.length ? total / priced.length : 0;
+  const unpricedCount = count - priced.length;
+  const most = priced.slice().sort((a, b) => b.price - a.price)[0] || null;
 
   const byCat = new Map();
   for (const it of items) {
@@ -333,7 +386,7 @@ function computeStats() {
   const retired = items.filter(i => i.status === '淘汰');
   const retiredTotal = retired.reduce((s, i) => s + (i.price || 0), 0);
 
-  return { count, total, avg, most, cats, years, retiredCount: retired.length, retiredTotal };
+  return { count, total, avg, unpricedCount, most, cats, years, retiredCount: retired.length, retiredTotal };
 }
 
 // ===== Backup freshness =====
@@ -691,7 +744,7 @@ function renderStats() {
         <div class="stat-hero">
           <div class="stat-hero-label">衣櫃總花費</div>
           <div class="stat-hero-value">${money(s.total)}</div>
-          <div class="stat-hero-sub">${s.count} 件 · 平均 ${money(s.avg)} / 件</div>
+          <div class="stat-hero-sub">${s.count} 件 · 平均 ${money(s.avg)} / 件${s.unpricedCount ? ` · ${s.unpricedCount} 件未填價格` : ''}</div>
         </div>
 
         ${s.most ? `
@@ -869,10 +922,11 @@ function openFilterSheet() {
         <div class="spacer-24"></div>
       </div>
     </div>
-  `, 'sheet', () => { closeOverlayNow(); renderApp(); });
+  `, 'sheet', () => { closeOverlayNow(); history.back(); });  // pop the sheet's own entry
 
   syncSheetChips();
-  history.pushState({ view: state.currentView, sheet: true }, '', '#filter');
+  navDepth++;
+  history.pushState({ ...histState(state.currentView, navDepth), sheet: true }, '', '#filter');
 }
 
 // Update chip active states in place — keeps the sheet's scroll position
@@ -912,40 +966,90 @@ function restoreScroll() {
 }
 
 // ===== Navigation (History API) =====
+// The closet is the root entry at depth 0; every navigate() pushes depth+1.
+// Knowing the depth lets save/delete jump straight back to the root instead
+// of pushing a new closet entry on top (which left a stale form one "back"
+// away). Entries carry a per-load session id so entries from before a reload
+// are treated as the root.
+const SESSION_ID = uuid();
+let navDepth = 0;
+
+function histState(view, depth) {
+  return { view, depth, sid: SESSION_ID };
+}
+
 function navigate(view) {
   saveScroll();
   if (view !== 'closet' && view !== state.currentView) scrollPositions[view] = 0;
   if (view === 'add') state.formBaseline = null;
   state.currentView = view;
-  history.pushState({ view }, '', '#' + view);
+  navDepth++;
+  history.pushState(histState(view, navDepth), '', '#' + view);
   renderApp();
 }
 
 function applyView(view) {
   saveScroll();
   if (view === 'closet') state.editingItem = null;
+  // Returning to the detail page from the form: show the saved item, not
+  // the form's working copy.
+  if (view === 'detail' && state.editingItem?.id) {
+    state.editingItem = state.items.find(i => i.id === state.editingItem.id) || null;
+  }
   if (view !== 'add') state.formBaseline = null;
   state.currentView = view;
   renderApp();
 }
 
+// After save/delete: go back to the root closet entry.
+function returnToCloset() {
+  state.editingItem = null;
+  state.formBaseline = null;
+  if (navDepth > 0) {
+    _skipDirtyCheck = true;
+    history.go(-navDepth);            // popstate → applyView('closet')
+  } else {
+    state.currentView = 'closet';
+    history.replaceState(histState('closet', 0), '', '#closet');
+    renderApp();
+  }
+}
+
 let _skipDirtyCheck = false;
 
 window.addEventListener('popstate', async (e) => {
+  const s = e.state;
+
   if (isOverlayActive()) {
-    dismissOverlay();
-    history.pushState({ view: state.currentView }, '', '#' + state.currentView);
+    if ($('#overlay').classList.contains('overlay-sheet')) {
+      // The filter sheet has its own history entry: back just closes it.
+      closeOverlayNow();
+      navDepth = s?.sid === SESSION_ID ? s.depth : 0;
+      applyView(state.currentView);
+    } else {
+      // Dialogs have no entry of their own: close it and cancel the navigation.
+      dismissOverlay();
+      history.pushState(histState(state.currentView, navDepth), '', '#' + state.currentView);
+    }
     return;
   }
-  const s = e.state || { view: 'closet' };
 
   if (state.currentView === 'add' && !_skipDirtyCheck && isFormDirty()) {
-    history.pushState({ view: 'add' }, '', '#add');
+    history.pushState(histState('add', navDepth), '', '#add');
     const ok = await showConfirm('放棄編輯？', '尚未儲存的變更會遺失。', { okText: '放棄', cancelText: '繼續編輯', danger: true });
     if (ok) { _skipDirtyCheck = true; clearDraft(); history.back(); }
     return;
   }
   _skipDirtyCheck = false;
+
+  if (s?.sid !== SESSION_ID) {
+    // An entry from before a reload: treat it as the root.
+    navDepth = 0;
+    history.replaceState(histState('closet', 0), '', '#closet');
+    applyView('closet');
+    return;
+  }
+  navDepth = s.depth;
   applyView(s.view || 'closet');
 });
 
@@ -955,6 +1059,7 @@ async function goBack() {
     if (!ok) return;
     clearDraft();
   }
+  if (navDepth === 0) { returnToCloset(); return; }
   _skipDirtyCheck = true;
   history.back();
 }
@@ -1161,6 +1266,10 @@ async function handleClick(e) {
     }
 
     case 'open-edit':
+      // Edit a copy. Editing the live object let a discarded form leave its
+      // changes (even a cleared photo) on the item in memory, which also broke
+      // backup export until the app was reloaded.
+      if (state.editingItem) state.editingItem = { ...state.editingItem };
       navigate('add');
       break;
 
@@ -1399,7 +1508,7 @@ function isIOS() {
 
 async function removeBackground(blob, onProgress) {
   if (!_bgRemoveModule) {
-    onProgress?.('下載去背模型 (首次約 40MB，會被瀏覽器快取)...');
+    onProgress?.('下載去背模型（首次約 55MB，之後可離線使用）...');
     _bgRemoveModule = await import('https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.6.0/+esm');
   }
   const useGPU = !isIOS() && await hasWebGPU();
@@ -1439,8 +1548,15 @@ async function saveItem() {
   };
 
   if (existing) {
+    const oldImageID = existing.imageID;
+    // Write a merged copy first; only update memory once the DB accepted it.
+    await dbPut('items', { ...existing, ...fields });
     Object.assign(existing, fields);
-    await dbPut('items', existing);
+    // The photo was replaced: the old one is no longer referenced.
+    if (oldImageID && oldImageID !== fields.imageID) {
+      try { await dbDelete('images', oldImageID); } catch {}
+      state.imageCache.delete(oldImageID);
+    }
   } else {
     const item = { id: uuid(), ...fields };
     await dbPut('items', item);
@@ -1452,15 +1568,14 @@ async function saveItem() {
   state.editingItem = null;
   state.formBaseline = null;
   showToast(existing ? '已更新' : '已儲存');
-  _skipDirtyCheck = true;
-  state.currentView = 'closet';
-  history.pushState({ view: 'closet' }, '', '#closet');
-  renderApp();
+  returnToCloset();
 }
 
 async function deleteItem() {
-  const it = state.editingItem;
-  if (!it || !it.id) return;
+  // Act on the saved item, not the form's working copy (which may hold
+  // unsaved changes), so "復原" restores exactly what was stored.
+  const it = state.items.find(x => x.id === state.editingItem?.id);
+  if (!it) return;
 
   const blob = it.imageID ? await dbGet('images', it.imageID) : null;
   await dbDelete('items', it.id);
@@ -1469,12 +1584,8 @@ async function deleteItem() {
     state.imageCache.delete(it.imageID);
   }
   state.items = state.items.filter(x => x.id !== it.id);
-  state.editingItem = null;
-  state.formBaseline = null;
-  _skipDirtyCheck = true;
-  state.currentView = 'closet';
-  history.pushState({ view: 'closet' }, '', '#closet');
-  renderApp();
+  clearDraft();
+  returnToCloset();
 
   showToast('已刪除', {
     actionLabel: '復原',
@@ -1493,6 +1604,7 @@ async function deleteItem() {
 async function exportBackup() {
   const overlay = createLoadingScreen('準備備份...');
   try {
+    const JSZip = await loadJSZip();
     const zip = new JSZip();
 
     // data.json compatible with Swift BackupService schema
@@ -1506,7 +1618,8 @@ async function exportBackup() {
       })),
       items: state.items.map(it => ({
         id: it.id.toUpperCase(),
-        imageID: it.imageID.toUpperCase(),
+        // Never let one incomplete record make the whole backup fail
+        imageID: it.imageID ? it.imageID.toUpperCase() : null,
         season: it.season,
         categoryID: it.categoryID ? it.categoryID.toUpperCase() : null,
         style: it.style || '',
@@ -1571,6 +1684,7 @@ async function handleImportFile(e) {
   if (!file) return;
   const overlay = createLoadingScreen('讀取備份...');
   try {
+    const JSZip = await loadJSZip();
     const zip = await JSZip.loadAsync(file);
     const dataFile = zip.file('data.json') || zip.file(/.*\/data\.json$/)[0];
     if (!dataFile) throw new Error('找不到 data.json');
